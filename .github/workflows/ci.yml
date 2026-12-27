@@ -15,24 +15,16 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v2
-      - uses: coursier/cache-action@v6
-      - uses: VirtusLab/scala-cli-setup@main
-        with:
-          jvm: temurin:21
-      - name: Install libpq (Linux)
-        if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libpq-dev
-      - name: Install libpq (macOS)
-        if: runner.os == 'macOS'
-        run: brew install libpq && brew link --force libpq
+      - name: Install Blood
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/v0.0.25/tools/install/install.sh -o "$RUNNER_TEMP/install-blood.sh"
+          sh "$RUNNER_TEMP/install-blood.sh" --version 0.0.25
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
       - run: |
           OUT=out/skunk-codegen-$(uname -m)-$(uname | tr '[:upper:]' '[:lower:]')
-          echo "Compiling to $OUT"
-          scala-cli --power package \
-            --native \
-            --native-mode release-fast PgCodeGen.scala \
-            -o $OUT -f && \
-          zip -j "${OUT}.zip" $OUT
+          mkdir -p out
+          blood build -o "$OUT"
+          zip -j "${OUT}.zip" "$OUT"
       - name: Upload command line binaries
         uses: actions/upload-artifact@v4
         with:
@@ -46,6 +38,12 @@ jobs:
       - uses: VirtusLab/scala-cli-setup@main
         with:
           jvm: temurin:21
+      - name: Install Blood
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/v0.0.25/tools/install/install.sh -o "$RUNNER_TEMP/install-blood.sh"
+          sh "$RUNNER_TEMP/install-blood.sh" --version 0.0.25
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - run: blood check && blood lint
       - run: ./test.sh
 
   publish-bin:

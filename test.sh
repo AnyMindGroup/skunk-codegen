@@ -1,119 +1,86 @@
 #!/usr/bin/env bash
-set -e
+set -euo pipefail
 
-# pick scala runner (prefer scala-cli, fallback to scala); fail if none available
+cd -- "$(dirname -- "$0")"
+
 if command -v scala-cli >/dev/null 2>&1; then
   SCALA_CMD=scala-cli
 elif command -v scala >/dev/null 2>&1; then
   SCALA_CMD=scala
 else
-  echo "❌ Neither scala-cli nor scala found on PATH" >&2
+  echo "Neither scala-cli nor scala found on PATH" >&2
   exit 1
 fi
 
-# generate binary
-CODEGEN_BIN=out/skunk-codegen-$(uname -m)-$(uname | tr '[:upper:]' '[:lower:]')
-$SCALA_CMD --power package \
-  --native \
-  --native-mode release-fast PgCodeGen.scala -source:future -Werror \
-  -o $CODEGEN_BIN -f
+if [[ -z "${CONTAINER_RUNTIME:-}" ]]; then
+  if docker info >/dev/null 2>&1; then
+    CONTAINER_RUNTIME=docker
+  elif podman info >/dev/null 2>&1; then
+    CONTAINER_RUNTIME=podman
+  else
+    echo "No usable Docker or Podman runtime found" >&2
+    exit 1
+  fi
+fi
+export CONTAINER_RUNTIME
 
-echo "⏳Test generated code"
-$CODEGEN_BIN \
-  -use-docker-image=postgres:17-alpine \
-  -output-dir=test-generated \
-  -pkg-name=generated \
-  -exclude-tables=unsupported_yet \
-  -source-dir=test/migrations \
-  -force=true
+mkdir -p out
+CODEGEN_BIN="out/skunk-codegen-$(uname -m)-$(uname | tr '[:upper:]' '[:lower:]')"
+blood build -o "$CODEGEN_BIN"
 
-TIMESTAMP_A=$(stat test-generated | grep Modify)
+codegen() {
+  "$CODEGEN_BIN" \
+    -use-docker-image=postgres:17-alpine \
+    -output-dir=test-generated \
+    -pkg-name=generated \
+    -exclude-tables=unsupported_yet \
+    "$@"
+}
 
-# run test for generated code
-$SCALA_CMD run PgCodeGenTest.scala -source:future -Werror
-echo "✅ Test of generated code successful"
+echo "Testing generated Scala with $CONTAINER_RUNTIME"
+codegen -source-dir=test/migrations -force=true
+"$SCALA_CMD" run PgCodeGenTest.scala -source:future -Werror
 
-echo "⏳running generator again with -force=true should re-run code generation"
-./$CODEGEN_BIN \
-  -use-docker-image="postgres:17-alpine" \
-  -output-dir=test-generated \
-  -pkg-name=generated \
-  -exclude-tables=unsupported_yet \
-  -source-dir=test/migrations \
-  -force=true
+# A file inside the cache directory is removed by regeneration and retained by a cache hit.
+generated_row=$(find test-generated/generated -name TestRow.scala -print -quit)
+cache_marker="$(dirname "$generated_row")/.test-cache-marker"
+connection_container=""
+cleanup() {
+  rm -f -- "$cache_marker"
+  if [[ -n "$connection_container" ]]; then
+    "$CONTAINER_RUNTIME" rm -f "$connection_container" >/dev/null
+  fi
+}
+trap cleanup EXIT
 
-TIMESTAMP_B=$(stat test-generated | grep Modify)
-
-if [ "$TIMESTAMP_A" != "$TIMESTAMP_B" ]; then
-  echo "✅ Code generation with -force=true as expected (timestamps differ)"
-else
-  echo "❌ Error: Code generation did not re-run (timestamps are the same)"
+touch "$cache_marker"
+codegen -source-dir=test/migrations -force=true
+if [[ -e "$cache_marker" ]]; then
+  echo "-force=true did not regenerate the cached files" >&2
   exit 1
 fi
 
-echo "⏳ running generator again with -force=false should not run code generation"
-./$CODEGEN_BIN \
-  -use-docker-image="postgres:17-alpine" \
-  -output-dir=test-generated \
-  -pkg-name=generated \
-  -exclude-tables=unsupported_yet \
-  -source-dir=test/migrations \
-  -force=false
-
-TIMESTAMP_C=$(stat test-generated | grep Modify)
-
-if [ "$TIMESTAMP_B" == "$TIMESTAMP_C" ]; then
-  echo "✅ Code generation with -force=false as expected (timestamps are the same)"
-else
-  echo "❌ Error: Code generation -force=false not as expected (timestamps differ)"
+touch "$cache_marker"
+codegen -source-dir=test/migrations -force=false
+codegen -source-dir=test/migrations_copy -force=false
+if [[ ! -f "$cache_marker" ]]; then
+  echo "Expected a cache hit for unchanged migrations, including with a non-SQL file added" >&2
   exit 1
 fi
 
-echo "⏳ running generator again with additional non-sql file and -force=false should not run code generation"
-./$CODEGEN_BIN \
-  -use-docker-image="postgres:17-alpine" \
-  -output-dir=test-generated \
-  -pkg-name=generated \
-  -exclude-tables=unsupported_yet \
-  -source-dir=test/migrations_copy \
-  -force=false
+echo "Testing code generation with a connection URL"
+name="skunk-codegen-uri-test-$$-$RANDOM"
+"$CONTAINER_RUNTIME" run --rm --detach --name "$name" \
+  --publish 127.0.0.1::5432 --env POSTGRES_PASSWORD=postgres postgres:17-alpine
+connection_container="$name"
+address=$("$CONTAINER_RUNTIME" port "$connection_container" 5432/tcp)
+codegen -source-dir=test/migrations -force=true \
+  "-use-connection=postgresql://postgres:postgres@$address/postgres"
+"$CONTAINER_RUNTIME" rm -f "$connection_container"
+connection_container=""
 
-TIMESTAMP_D=$(stat test-generated | grep Modify)
-
-if [ "$TIMESTAMP_B" == "$TIMESTAMP_D" ]; then
-  echo "✅ Code generation with additional non-sql file and -force=false as expected (timestamps are the same)"
-else
-  echo "❌ Error: Code generation with additional non-sql file and -force=false not as expected (timestamps differ)"
+echo "Testing failure on invalid SQL"
+if codegen -source-dir=test/migrations_invalid -force=true; then
+  echo "Invalid SQL did not fail code generation" >&2
   exit 1
-fi
-
-echo "⏳ running code generator with provided connection"
-docker run --rm --name codegentest -e POSTGRES_PASSWORD=postgres -p 5555:5432 -d postgres:17-alpine
-
-(./$CODEGEN_BIN \
-  -use-docker-image="postgres:17-alpine" \
-  -output-dir=test-generated \
-  -pkg-name=generated \
-  -exclude-tables=unsupported_yet \
-  -source-dir=test/migrations \
-  -use-connection=postgresql://postgres:postgres@localhost:5555/postgres \
-  -force=true && echo "✅ Code generation for provided connection ok.") || (
-  docker rm -f codegentest
-  exit 1
-)
-
-docker rm -f codegentest
-
-echo "⏳Process should fail on running invalid sql"
-if $CODEGEN_BIN \
-  -use-docker-image=postgres:17-alpine \
-  -output-dir=test-generated \
-  -pkg-name=generated \
-  -exclude-tables=unsupported_yet \
-  -source-dir=test/migrations_invalid \
-  -force=true; then
-  echo "❌ Process did not fail as expected"
-  exit 1
-else
-  echo "✅ Process failed as expected"
 fi
