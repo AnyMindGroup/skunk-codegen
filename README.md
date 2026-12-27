@@ -99,4 +99,4 @@ def skunkCodeGenTask(
 
 ## Build and test
 
-With [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25) installed, run `blood build -o skunk_codegen`. Run `./test.sh` with Scala CLI, Java, and a working Docker or Podman runtime to build the native generator, generate Scala sources, then compile and exercise them against PostgreSQL.
+With [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25) installed, fetch the locked dependencies with `blood pkg fetch`, then run `blood build -o skunk_codegen`. Run `./test.sh` with Scala CLI, Java, and a working Docker or Podman runtime to build the native generator, generate Scala sources, then compile and exercise them against PostgreSQL.
