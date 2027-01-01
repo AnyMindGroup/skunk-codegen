@@ -4,6 +4,8 @@ on:
     branches: [master]
     tags: [v*]
   pull_request:
+env:
+  BLOOD_VERSION: "0.0.30"
 concurrency:
   group: ${{ github.workflow }} @ ${{ github.ref }}
   cancel-in-progress: true
@@ -11,28 +13,24 @@ jobs:
   build:
     strategy:
       matrix:
-        os: [ubuntu-latest, ubuntu-24.04-arm, macos-15]
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-26]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v2
-      - uses: coursier/cache-action@v6
-      - uses: VirtusLab/scala-cli-setup@main
-        with:
-          jvm: temurin:21
-      - name: Install libpq (Linux)
-        if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libpq-dev
-      - name: Install libpq (macOS)
-        if: runner.os == 'macOS'
-        run: brew install libpq && brew link --force libpq
+      - name: Install Blood
+        run: |
+          curl -fsSL "https://raw.githubusercontent.com/anomalyco/blood/v${BLOOD_VERSION}/tools/install/install.sh" -o "$RUNNER_TEMP/install-blood.sh"
+          sh "$RUNNER_TEMP/install-blood.sh" --version "$BLOOD_VERSION"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - run: blood pkg fetch
       - run: |
+          if [ "${{ matrix.os }}" = ubuntu-24.04-arm ]; then
+            export BLOOD_CC=clang-18
+          fi
           OUT=out/skunk-codegen-$(uname -m)-$(uname | tr '[:upper:]' '[:lower:]')
-          echo "Compiling to $OUT"
-          scala-cli --power package \
-            --native \
-            --native-mode release-fast PgCodeGen.scala \
-            -o $OUT -f && \
-          zip -j "${OUT}.zip" $OUT
+          mkdir -p out
+          blood build -o "$OUT"
+          zip -j "${OUT}.zip" "$OUT"
       - name: Upload command line binaries
         uses: actions/upload-artifact@v4
         with:
@@ -46,6 +44,13 @@ jobs:
       - uses: VirtusLab/scala-cli-setup@main
         with:
           jvm: temurin:21
+      - name: Install Blood
+        run: |
+          curl -fsSL "https://raw.githubusercontent.com/anomalyco/blood/v${BLOOD_VERSION}/tools/install/install.sh" -o "$RUNNER_TEMP/install-blood.sh"
+          sh "$RUNNER_TEMP/install-blood.sh" --version "$BLOOD_VERSION"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - run: blood pkg fetch
+      - run: blood check && blood lint
       - run: ./test.sh
 
   publish-bin:

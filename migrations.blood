@@ -1,0 +1,89 @@
+namespace skunk_codegen
+
+priv struct Migration {
+    path: str,
+    version: MigrationVersion,
+}
+
+priv struct MigrationScript {
+    path: str,
+    sql: str,
+}
+
+priv enum MigrationVersion {
+    Versioned(Vec<i32>),
+    Repeatable(str),
+}
+
+priv fn compare_migrations(a: Migration, b: Migration) -> Ordering {
+    let order = match (a.version, b.version) {
+        (.Repeatable(x), .Repeatable(y)) => x.cmp(y),
+        (.Versioned(x), .Versioned(y)) => {
+            let compared = Ordering.Equal
+            for i in 0..std.num.max(x.len(), y.len()) {
+                compared = (x.get_cloned(i) ?? 0).cmp(y.get_cloned(i) ?? 0)
+                if compared != .Equal { break }
+            }
+            compared
+        }
+        (.Repeatable, .Versioned) => Ordering.Greater,
+        (.Versioned, .Repeatable) => Ordering.Less,
+    }
+    if order == .Equal { a.path.cmp(b.path) } else { order }
+}
+
+priv fn parse_migration(name: str) -> MigrationVersion
+    fails { CodegenError }
+{
+    let stem = name[..name.len() - 4]
+    let split = stem.find("__") catch { NotFound => fail CodegenError.Invalid("Invalid migration file name: $name") }
+    if split == 0 || split + 2 == stem.len() {
+        fail CodegenError.Invalid("Invalid migration file name: $name")
+    }
+    if stem[..split] == "R" {
+        return .Repeatable(stem[split + 2..].clone())
+    }
+    if name.starts_with("V") && split > 1 {
+        let version_text = stem[1..split].clone()
+        let parts = version_text.split(".")
+        let version: Vec<i32> = []
+        for part in parts {
+            version.push(std.num.parse_i32(part) catch {
+                std.Malformed | std.Overflow => fail CodegenError.Invalid("Invalid migration version: $name"),
+            })
+        }
+        return .Versioned(move version)
+    }
+    fail CodegenError.Invalid("Invalid migration file name: $name")
+}
+
+priv fn collect_migrations(path: str, mut migrations: Vec<Migration>)
+    needs { std.sys.Fs } fails { CodegenError, std.sys.IoError }
+{
+    for entry in std.sys.Fs.list(path)? {
+        let child = std.path.join(path, entry.name)
+        if entry.kind is .Dir {
+            collect_migrations(child, mut migrations)?
+        } else if entry.name.ends_with(".sql") && (entry.kind is .File | .Symlink) {
+            let version = parse_migration(entry.name)?
+            migrations.push(Migration { path: move child, version: move version })
+        }
+    }
+}
+
+priv fn read_migrations(source: str) -> (Vec<MigrationScript>, str)
+    needs { std.sys.Fs } fails { CodegenError, std.sys.IoError, std.Malformed }
+{
+    let migrations: Vec<Migration> = []
+    collect_migrations(source, mut migrations)?
+    migrations.sort_by(compare_migrations)
+    let digest = std.crypto.Sha1.new()
+    let scripts: Vec<MigrationScript> = []
+    for migration in move migrations {
+        let bytes = std.sys.Fs.read(migration.path)?
+        digest.update(bytes)
+        let sql = std.text.from_utf8(bytes)?
+        scripts.push(MigrationScript { path: move migration.path, sql: move sql })
+    }
+    (move scripts, std.enc.hex_str(digest.finish()))
+}

@@ -4,15 +4,12 @@
 //> using jvm system
 //> using file test-generated/generated
 
-import scala.annotation.tailrec
 import scala.concurrent.duration.*
-import scala.util.Random
 
-import java.net.ServerSocket
 import java.time.{OffsetDateTime, ZoneOffset}
 import java.time.temporal.ChronoUnit
 
-import cats.effect.{ExitCode, IO, IOApp}
+import cats.effect.{ExitCode, IO, IOApp, Resource}
 import cats.effect.std.Console
 import cats.implicits.*
 import dumbo.ConnectionConfig
@@ -30,25 +27,10 @@ import sys.process.*
 
 object GeneratedCodeTest extends IOApp {
   override def run(args: List[String]): IO[ExitCode] =
-    (for
-      testDbPort <- IO(findFreePort())
-      _ <- IO(
-        List(
-          "docker run",
-          s"-p $testDbPort:5432",
-          "-h localhost",
-          "-e POSTGRES_USER=postgres",
-          "-e POSTGRES_PASSWORD=postgres",
-          "--name codegen-test",
-          "-d",
-          "postgres:17-alpine"
-        ).mkString(" ").!!
-      )
-      _ <- awaitReadiness(testDbPort)
-      _ <- migrate(testDbPort)
-      _ <- Session
+    postgres.use { testDbPort =>
+      awaitReadiness(testDbPort) >> migrate(testDbPort) >> Session
         .Builder[IO]
-        .withHost("localhost")
+        .withHost("127.0.0.1")
         .withPort(testDbPort)
         .withDatabase("postgres")
         .withCredentials(Credentials(user = "postgres", password = Some("postgres")))
@@ -213,15 +195,29 @@ object GeneratedCodeTest extends IOApp {
             _ <- IO.println("Test successful!")
           } yield ()
         }
-    yield ()).attempt.flatMap:
-      case Right(_)  => IO("docker rm -f codegen-test".!!).as(ExitCode.Success)
-      case Left(err) => Console[IO].printStackTrace(err) >> IO("docker rm -f codegen-test".!!).as(ExitCode.Error)
+    }.attempt.flatMap:
+      case Right(_)  => IO.pure(ExitCode.Success)
+      case Left(err) => Console[IO].printStackTrace(err).as(ExitCode.Error)
+
+  private def postgres: Resource[IO, Int] =
+    for
+      id <- Resource.eval(IO.randomUUID)
+      runtime = sys.env.getOrElse("CONTAINER_RUNTIME", "docker")
+      name = s"skunk-codegen-test-$id"
+      _ <- Resource.make(IO(
+        Seq(
+          runtime, "run", "--rm", "--detach", "--publish", "127.0.0.1::5432",
+          "--env", "POSTGRES_PASSWORD=postgres", "--name", name, "postgres:17-alpine"
+        ).!!
+      ))(_ => IO(Seq(runtime, "rm", "-f", name).!!).void)
+      port <- Resource.eval(IO(Seq(runtime, "port", name, "5432/tcp").!!.trim.stripPrefix("127.0.0.1:").toInt))
+    yield port
 
   private def migrate(port: Int) = dumbo.Dumbo
     .withFilesIn[IO](Path("test/migrations"))
     .apply(
       connection = ConnectionConfig(
-        host = "localhost",
+           host = "127.0.0.1",
         port = port,
         user = "postgres",
         database = "postgres",
@@ -230,22 +226,12 @@ object GeneratedCodeTest extends IOApp {
     )
     .runMigration
 
-  @tailrec
-  private def findFreePort(): Int =
-    try
-      val portCandidate = 1024 + Random.nextInt(65535 - 1024)
-      val socket = new ServerSocket(portCandidate)
-      val port = socket.getLocalPort
-      socket.close()
-      port
-    catch case e: Throwable => findFreePort()
-
   private def awaitReadiness(port: Int) =
     fs2.Stream
       .repeatEval(
         Session
           .single[IO](
-            host = "localhost",
+              host = "127.0.0.1",
             port = port,
             user = "postgres",
             database = "postgres",
@@ -260,5 +246,5 @@ object GeneratedCodeTest extends IOApp {
       .unNoneTerminate
       .compile
       .drain
-      .onError(e => IO.println(s"Could not connect to docker on localhost:$port ${e.getMessage()}"))
+      .onError(e => IO.println(s"Could not connect to PostgreSQL on 127.0.0.1:$port: ${e.getMessage()}"))
 }

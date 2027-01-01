@@ -1,0 +1,138 @@
+namespace skunk_codegen
+
+priv fn runtime_available(runtime: str) -> bool needs { std.sys.Process } {
+    let command = std.sys.command(runtime)
+    command.args = ["info"]
+    command.stdout = .Null
+    command.stderr = .Null
+    command.timeout_ns = 5_000_000_000
+    match (try std.sys.Process.run_status(command)) {
+        .Ok(output) => output.status is .Code { code: 0 },
+        .Err => false,
+    }
+}
+
+priv fn container_runtime() -> str needs { std.sys.Env, std.sys.Process } fails { CodegenError } {
+    if std.sys.Env.var("CONTAINER_RUNTIME") is .Some(runtime) && !runtime.is_empty() {
+        return runtime.clone()
+    }
+    if runtime_available("docker") { return "docker" }
+    if runtime_available("podman") { return "podman" }
+    fail CodegenError.Invalid("No usable Docker or Podman runtime found (set CONTAINER_RUNTIME to override)")
+}
+
+priv fn container_command(runtime: str, move args: Vec<str>, timeout_ns: u64) -> std.sys.Output
+    needs { std.sys.Process } fails { CodegenError, std.sys.IoError }
+{
+    let command = std.sys.command(runtime)
+    command.args = move args
+    command.timeout_ns = timeout_ns
+    let output = std.sys.Process.run_status(command)?
+    if !(output.status is .Code { code: 0 }) {
+        fail CodegenError.Invalid("$runtime ${command.args[0]} failed: ${output.stderr.trim()}")
+    }
+    move output
+}
+
+priv fn remove_container(runtime: str, name: str) needs { std.sys.Process, std.sys.Stdio } {
+    let _ = container_command(runtime, ["rm", "-f", name.clone()], 10_000_000_000) catch {
+        CodegenError.Invalid(message) => { std.sys.Stdio.eprintln(message); return }
+        std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("Removing $name: $kind"); return }
+    }
+}
+
+priv fn introspect_container(suffix: str, options: Options, migrations: Vec<MigrationScript>) -> Schema
+    needs { std.sys.Host, crypto.Crypto, tls.Tls }
+    fails { CodegenError, pg.Error, std.sys.IoError, std.Malformed, std.Overflow }
+{
+    let runtime = container_runtime()?
+    let name = "skunk-codegen-${suffix}"
+    let database = "codegen_db_$suffix"
+    let _ = container_command(runtime, [
+        "run", "--rm", "--detach", "--publish", "127.0.0.1::5432", "--name", name.clone(),
+        "--env", "POSTGRES_USER=postgres", "--env", "POSTGRES_PASSWORD=postgres",
+        "--env", "POSTGRES_DB=$database", "--",
+        options.docker_image.clone(),
+    ], 120_000_000_000)?
+    defer remove_container(runtime, name)
+    let port_output = container_command(runtime, ["port", name.clone(), "5432/tcp"], 10_000_000_000)?
+    let address = port_output.stdout.trim()
+    let prefix = "127.0.0.1:"
+    if !address.starts_with(prefix) {
+        fail CodegenError.Invalid("Cannot determine published PostgreSQL port: $address")
+    }
+    let port = std.num.parse_u64(address[prefix.len()..])?
+    if port == 0 || port > 65_535 { fail CodegenError.Invalid("Invalid PostgreSQL port: $port") }
+    let config = pg.Config {
+        host: "127.0.0.1",
+        port: port.to_u16(),
+        user: "postgres",
+        password: "postgres",
+        database: move database,
+        sslmode: .Disable,
+        connect_timeout_ms: 1000,
+    }
+    let conn = connect_ready(config)?
+    defer conn.close()
+    introspect(mut conn, options, migrations)?
+}
+
+priv fn introspect_url(url: str, suffix: str, options: Options, migrations: Vec<MigrationScript>) -> Schema
+    needs { std.sys.Host, crypto.Crypto, tls.Tls }
+    fails { CodegenError, pg.Error, std.sys.IoError, std.Malformed, std.Overflow }
+{
+    let config = pg.Config.from_url(url)?
+    if config.sslmode is .Require | .VerifyFull {
+        fail CodegenError.Invalid("TLS is not supported; use a disposable local PostgreSQL database")
+    }
+    config.sslmode = .Disable
+    config.connect_timeout_ms = 1000
+    let admin = connect_ready(config)?
+    defer admin.close()
+    let database = "codegen_db_$suffix"
+    let identifier = pg.quote_ident(database)?
+    let _ = admin.simple_query("CREATE DATABASE $identifier")?
+    defer drop_database(mut admin, identifier)
+    config.database = database
+    let conn = pg.connect(config)?
+    defer conn.close()
+    introspect(mut conn, options, migrations)?
+}
+
+priv fn drop_database(mut admin: pg.Conn, identifier: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, tls.Tls }
+{
+    let _ = admin.simple_query("DROP DATABASE $identifier") catch {
+        err => { std.sys.Stdio.eprintln("Dropping temporary database $identifier: $err"); return }
+    }
+}
+
+priv fn connect_ready(config: pg.Config) -> pg.Conn
+    needs { std.sys.Host, crypto.Crypto, tls.Tls } fails { pg.Error }
+{
+    let deadline = std.sys.Clock.now() + 25_000_000_000
+    loop {
+        match move (try pg.connect(config)) {
+            .Ok(conn) => return move conn,
+            .Err(err) => {
+                if std.sys.Clock.now() >= deadline { fail err }
+                std.sys.Clock.sleep(std.time.millis(250))
+            }
+        }
+    }
+}
+
+priv fn introspect(mut conn: pg.Conn, options: Options, migrations: Vec<MigrationScript>) -> Schema
+    needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { CodegenError, pg.Error, std.sys.IoError, std.Malformed, std.Overflow }
+{
+    for migration in migrations {
+        if options.debug {
+            std.sys.Stdio.write_out("Running migration for ${migration.path}\n")?
+        }
+        let _ = conn.simple_query(migration.sql) catch {
+            err => fail CodegenError.Invalid("Migration ${migration.path}: $err"),
+        }
+    }
+    load_schema(mut conn, options.exclude_tables)?
+}

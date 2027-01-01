@@ -1,0 +1,14 @@
+Package {
+    name: "skunk_codegen"
+    entry: "skunk_codegen.main"
+    toolchain: "0.0.30"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "crypto", source: .Blood }
+        Dep { name: "pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+    ]
+    grants: [
+        Grant { via: ["pg", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
+    ]
+}

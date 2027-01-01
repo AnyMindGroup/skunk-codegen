@@ -1,0 +1,365 @@
+namespace skunk_codegen
+
+priv struct ScalaFile {
+    name: str,
+    contents: str,
+}
+
+priv fn scala_string(value: str) -> str {
+    let escaped = value.replace("\\", "\\\\").replace("\"", "\\\"")
+        .replace("\r", "\\r").replace("\n", "\\n").replace("\t", "\\t")
+    "\"${escaped}\""
+}
+
+priv fn capitalize(word: str) -> str {
+    if word.is_empty() { return "" }
+    let end: u64 = 1
+    while end < word.len() && (word.byte(end) & 0xc0) == 0x80 { end += 1 }
+    "${std.text.upper(word[..end])}${word[end..]}"
+}
+
+priv fn camel_case(name: str, upper_first: bool) -> str {
+    let result = ""
+    let capitalize_next = upper_first
+    for word in name.split("_") {
+        result.push(if capitalize_next { capitalize(word) } else { word.clone() })
+        capitalize_next = true
+    }
+    move result
+}
+
+priv fn scala_identifier(name: str) -> str {
+    if name.is_empty() { return "`_`" }
+    if name is "type" | "import" | "val" {
+        return "`${name}`"
+    }
+    let first = name.byte(0)
+    if (first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z') || first >= 0x80 {
+        return name.clone()
+    }
+    "`${name}`"
+}
+
+priv fn scala_name(name: str) -> str { scala_identifier(camel_case(name, false)) }
+priv fn scala_type_name(name: str) -> str { camel_case(name, true) }
+
+priv fn render_schema(schema: Schema, package_name: str) -> Vec<ScalaFile> {
+    let files = render_package(schema.tables, package_name)
+    for enumeration in schema.enums {
+        files.push(render_enum(enumeration, package_name))
+    }
+    for table in schema.tables {
+        let columns = table.columns.filter { column => column.role == .Ordinary }
+        if columns.is_empty() { continue }
+        let generated = table.columns.filter { column => column.auto_increment }
+        generated.append_move(table.columns.filter { column => column.role == .Generated && !column.auto_increment })
+        let foreign_keys = table.columns.filter { column => column.role == .GeneratedForeignKey }
+        let type_name = scala_type_name(table.name)
+        let row_name = "${type_name}Row"
+        let table_name = "${type_name}Table"
+        let constraint = primary_unique_constraint(table)
+        files.push(ScalaFile {
+            name: "${row_name}.scala",
+            contents: render_row(table, columns, row_name, "${type_name}Update", constraint, package_name),
+        })
+        files.push(ScalaFile {
+            name: "${table_name}.scala",
+            contents: render_table(table, columns, generated, foreign_keys, row_name, table_name, constraint, package_name),
+        })
+    }
+    move files
+}
+
+priv fn primary_unique_constraint(table: Table) -> Option<Constraint> {
+    for constraint in table.constraints {
+        if constraint.kind == "p" { return .Some(constraint.clone()) }
+    }
+    for constraint in table.constraints {
+        if constraint.kind == "u" { return .Some(constraint.clone()) }
+    }
+    .None
+}
+
+priv fn render_enum(enumeration: PgEnum, package_name: str) -> ScalaFile {
+    let name = scala_type_name(enumeration.name)
+    let cases = std.text.join(enumeration.labels.map { label =>
+        "  case ${scala_type_name(std.text.lower(label))} extends ${name}(${scala_string(label)})"
+    }, "\n")
+    ScalaFile {
+        name: "${name}.scala",
+        contents: """
+            package $package_name
+
+            import skunk.Codec
+            import skunk.data.Type
+
+            enum ${name}(val value: String):
+            $cases
+
+            object $name:
+              given codec: Codec[$name] =
+                Codec.simple[$name](
+                  a => a.value,
+                  s => ${name}.values.find(_.value == s).toRight(s"Invalid ${enumeration.name} type: $$s"),
+                  Type(${scala_string(enumeration.name)}),
+                )
+            """,
+    }
+}
+
+priv fn render_package(tables: Vec<Table>, package_name: str) -> Vec<ScalaFile> {
+    let indexes = ""
+    let constraints = ""
+    for table in tables {
+        for index in table.indexes {
+            indexes.push("  val ${scala_name(index.name)} = Index(name = ${scala_string(index.name)}, createSql = ${scala_string(index.sql)})\n")
+        }
+        for constraint in table.constraints {
+            constraints.push("  val ${scala_name(constraint.name)} = Constraint(name = ${scala_string(constraint.name)})\n")
+        }
+    }
+    let index_object = if indexes.is_empty() { "" } else { "\nobject indexes:\n$indexes" }
+    let constraint_object = if constraints.is_empty() { "" } else { "\nobject constraints:\n$constraints" }
+    let qualifier = package_name.split(".")
+    let last_part = qualifier[qualifier.len() - 1]
+    [
+        ScalaFile {
+            name: "package.scala",
+            contents: """
+                package $package_name
+
+                extension [A](arrCodec: skunk.Codec[skunk.data.Arr[A]])
+                  def _list(using factory: scala.collection.Factory[A, List[A]]): skunk.Codec[List[A]] =
+                    arrCodec.imap(arr => arr.flattenTo(factory))(xs => skunk.data.Arr.fromFoldable(xs))
+                $index_object$constraint_object
+                """,
+        },
+        ScalaFile {
+            name: "Index.scala",
+            contents: "package $package_name\n\nfinal case class Index(name: String, createSql: String)\n",
+        },
+        ScalaFile {
+            name: "Constraint.scala",
+            contents: "package $package_name\n\nfinal case class Constraint(name: String)\n",
+        },
+        ScalaFile {
+            name: "Cols.scala",
+            contents: """
+                package $package_name
+                import skunk.*
+                import cats.data.NonEmptyList
+                import cats.implicits.*
+
+                final case class Cols[A] private[$last_part] (names: NonEmptyList[String], codec: Codec[A], tableAlias: String)
+                    extends (A => AppliedCol[A]) {
+                  def name: String                      = names.intercalate(",")
+                  def fullName: String                  = names.map(n => s"$${tableAlias}.$$n").intercalate(",")
+                  def aliasedName: String               = names.map(name => s"$${tableAlias}.$${name} $${tableAlias}__$$name").intercalate(",")
+                  def ~[B](that: Cols[B]): Cols[(A, B)] = Cols(this.names ::: that.names, this.codec ~ that.codec, this.tableAlias)
+                  def apply(a: A): AppliedCol[A]        = AppliedCol(this, a)
+                }
+
+                final case class AppliedCol[A] (cols: Cols[A], value: A) {
+                  def name     = cols.name
+                  def fullName = cols.fullName
+                  def codec    = cols.codec
+
+                  def ~[B] (that: AppliedCol[B]): AppliedCol[(A, B)] = AppliedCol(this.cols ~ that.cols, (this.value, that.value))
+                }
+                """,
+        },
+    ]
+}
+
+priv fn column_names(columns: Vec<Column>, sep: str) -> str {
+    std.text.join(columns.map { column => column.name.clone() }, sep)
+}
+
+priv fn column_codecs(columns: Vec<Column>) -> str {
+    std.text.join(columns.map { column => column.codec.clone() }, " *: ")
+}
+
+priv fn column_types(columns: Vec<Column>) -> str {
+    std.text.join(columns.map { column => column.scala_type.clone() }, " *: ")
+}
+
+priv fn render_fields(columns: Vec<Column>) -> Vec<str> {
+    columns.map { column =>
+        "    val ${scala_identifier(column.name)} = Cols(NonEmptyList.of(${scala_string(column.name)}), ${column.codec}, tableName)"
+    }
+}
+
+priv fn render_row(
+    table: Table, columns: Vec<Column>, row_name: str, update_name: str,
+    constraint: Option<Constraint>, package_name: str,
+) -> str {
+    let props = std.text.join(columns.map { column => "    ${scala_name(column.name)}: ${column.scala_type}" }, ",\n")
+    let codecs = column_codecs(columns)
+    let update_columns: Vec<Column> = []
+    if constraint is .Some(key) && !table.is_view {
+        update_columns = columns.filter { column => !key.columns.contains(column.name) }
+    }
+    let imports = ""
+    let methods = ""
+    let update = ""
+    if !update_columns.is_empty() {
+        imports = "import skunk.implicits.*\nimport cats.implicits.*\n"
+        let assignments = std.text.join(update_columns.map { column =>
+            let name = scala_name(column.name)
+            "    $name = Some($name)"
+        }, ",\n")
+        let update_props = std.text.join(update_columns.map { column =>
+            "    ${scala_name(column.name)}: Option[${column.scala_type}]"
+        }, ",\n")
+        let fragments = std.text.join(update_columns.map { column =>
+            "    ${scala_name(column.name)}.map(sql\"${column.name}=$${${column.codec}}\".apply(_))"
+        }, ",\n")
+        methods = """
+             {
+              def asUpdate: $update_name = $update_name(
+            $assignments
+              )
+
+              def withUpdateAll: ($row_name, AppliedFragment) = (this, asUpdate.fragment)
+              def withUpdate(f: $update_name => $update_name): ($row_name, AppliedFragment) = (this, f(asUpdate).fragment)
+            }
+            """
+        update = """
+
+            final case class $update_name(
+            $update_props
+            ) {
+              def fragment: AppliedFragment = List(
+            $fragments
+              ).flatten.intercalate(void",")
+            }
+            """
+    }
+    """
+        package $package_name
+
+        import skunk.*
+        $imports
+        final case class $row_name(
+        $props
+        )$methods
+
+        object $row_name {
+          given codec: Codec[$row_name] = ($codecs).to[$row_name]
+        }
+        $update
+        """
+}
+
+priv fn render_table(
+    table: Table, columns: Vec<Column>, generated: Vec<Column>, foreign_keys: Vec<Column>,
+    row_name: str, table_name: str, constraint: Option<Constraint>, package_name: str,
+) -> str {
+    let names = std.text.join(columns.map { column => scala_string(column.name) }, ",")
+    let fields = render_fields(generated)
+    fields.append_move(render_fields(foreign_keys))
+    fields.append_move(render_fields(columns))
+    let fields_text = std.text.join(fields, "\n")
+    let query_type = row_name.clone()
+    let query_codec = "${row_name}.codec"
+    let all_names = column_names(columns, ",")
+    if !foreign_keys.is_empty() {
+        let fk_types = column_types(foreign_keys)
+        let fk_codecs = column_codecs(foreign_keys)
+        let fk_type = if foreign_keys.len() == 1 { fk_types } else { "($fk_types *: EmptyTuple)" }
+        let fk_codec = if foreign_keys.len() == 1 { fk_codecs } else { "($fk_codecs)" }
+        query_type = "($fk_type ~ $row_name)"
+        query_codec = "$fk_codec ~ ${row_name}.codec"
+        all_names = "${column_names(foreign_keys, ",")},$all_names"
+    }
+    let writes = if table.is_view { "" } else {
+        render_writes(all_names, query_type, query_codec, generated, constraint)
+    }
+    let select_generated = ""
+    if !generated.is_empty() {
+        let names_with_generated = "${column_names(generated, ", ")}, ${column_names(columns, ", ")}"
+        select_generated = """
+
+              def selectAllWithGenerated[A](addClause: Fragment[A] = Fragment.empty): Query[A, ${column_types(generated)} *: $row_name *: EmptyTuple] =
+                sql"SELECT $names_with_generated FROM #$$tableName $$addClause".query(${column_codecs(generated)} *: ${row_name}.codec)
+            """
+    }
+    """
+        package $package_name
+
+        import skunk.*
+        import skunk.implicits.*
+        import cats.data.NonEmptyList
+
+        class ${table_name}(val tableName: String) {
+          def withPrefix(prefix: String): $table_name = new ${table_name}(prefix + tableName)
+          def withAlias(alias: String): $table_name   = new ${table_name}(alias)
+
+          val all = Cols(NonEmptyList.of($names), ${row_name}.codec, tableName)
+
+          object column {
+        $fields_text
+          }
+        $writes$select_generated
+
+          def selectAll[A](addClause: Fragment[A] = Fragment.empty): Query[A, $query_type] =
+            sql"SELECT $all_names FROM #$$tableName $$addClause".query($query_codec)
+
+          def select[A, B](cols: Cols[A], rest: Fragment[B] = Fragment.empty): Query[B, A] =
+            sql"SELECT #$${cols.name} FROM #$$tableName $$rest".query(cols.codec)
+        }
+
+        object $table_name extends ${table_name}(${scala_string(table.name)})
+        """
+}
+
+priv fn render_writes(
+    names: str, query_type: str, query_codec: str, generated: Vec<Column>, constraint: Option<Constraint>,
+) -> str {
+    let returning = ""
+    let returning_type = ""
+    let operation = "command"
+    if !generated.is_empty() {
+        returning = " RETURNING ${column_names(generated, ",")}"
+        returning_type = column_types(generated)
+        if generated.len() > 1 { returning_type.push(" *: EmptyTuple") }
+        operation = "query(${column_codecs(generated)})"
+    }
+    let enter_type = query_signature(query_type, returning_type)
+    let upsert = ""
+    if constraint is .Some(key) {
+        let upsert_type = query_signature("$query_type *: updateFr.A *: EmptyTuple", returning_type)
+        let insert_sql = r#"sql"""INSERT INTO #$tableName"#
+        let end_sql = "\"\"\""
+        upsert = """
+
+              def upsertQuery(updateFr: AppliedFragment, constraint: Constraint = Constraint(${scala_string(key.name)})): $upsert_type =
+                $insert_sql ($names) VALUES ($${$query_codec})
+                      ON CONFLICT ON CONSTRAINT #$${constraint.name}
+                      DO UPDATE SET $${updateFr.fragment}$returning$end_sql.$operation
+            """
+    }
+    """
+        $upsert
+
+          def insertQuery(ignoreConflict: Boolean = true): $enter_type = {
+            val onConflictFr = if ignoreConflict then const" ON CONFLICT DO NOTHING" else const""
+            sql"INSERT INTO #$$tableName ($names) VALUES ($${$query_codec})$$onConflictFr$returning".$operation
+          }
+
+          def insert[A](cols: Cols[A]): Command[A] =
+            sql"INSERT INTO #$$tableName (#$${cols.name}) VALUES ($${cols.codec})".command
+
+          def insert0[A, B](cols: Cols[A], rest: Fragment[B] = sql"ON CONFLICT DO NOTHING")(using
+            ev: Void =:= B
+          ): Command[A] =
+            (sql"INSERT INTO #$$tableName (#$${cols.name}) VALUES ($${cols.codec}) " ~ rest).command.contramap[A](a => (a, ev.apply(Void)))
+
+          def insert[A, B](cols: Cols[A], rest: Fragment[B] = sql"ON CONFLICT DO NOTHING"): Command[(A, B)] =
+            (sql"INSERT INTO #$$tableName (#$${cols.name}) VALUES ($${cols.codec})" ~ rest).command
+        """
+}
+
+priv fn query_signature(input: str, output: str) -> str {
+    if output.is_empty() { "Command[$input]" } else { "Query[$input, $output]" }
+}

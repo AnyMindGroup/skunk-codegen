@@ -1,0 +1,169 @@
+namespace skunk_codegen
+
+@derive(Show)
+priv enum CodegenError {
+    Invalid(str),
+}
+
+priv struct Options {
+    output_dir: str,
+    package_name: str,
+    source_dir: str,
+    docker_image: str,
+    connection_url: Option<str>,
+    exclude_tables: Vec<str>,
+    debug: bool,
+    force: bool,
+}
+
+priv fn require_option(args: Map<str, str>, key: str) -> str fails { CodegenError } {
+    let .Some(value) = args.lookup(key) else { fail CodegenError.Invalid("Missing argument $key") }
+    if value.is_empty() { fail CodegenError.Invalid("Missing value for $key") }
+    move value
+}
+
+priv fn parse_args(args: Vec<str>) -> Options fails { CodegenError } {
+    let flags: Map<str, str> = Map.new()
+    for arg in args {
+        let split = arg.find("=") catch { NotFound => fail CodegenError.Invalid("Expected -option=value: $arg") }
+        let value = arg[split + 1..].clone()
+        if value.starts_with("\"") { value = value[1..].clone() }
+        if value.starts_with("'") { value = value[1..].clone() }
+        if value.ends_with("\"") { value = value[..value.len() - 1].clone() }
+        if value.ends_with("'") { value = value[..value.len() - 1].clone() }
+        flags.insert(arg[..split].clone(), move value)
+    }
+
+    let scala_version = flags.lookup("-scala-version") ?? "3.7.1"
+    if !scala_version.starts_with("3") {
+        fail CodegenError.Invalid("Scala version smaller than 3 is not supported. Used version: $scala_version")
+    }
+    let package_name = require_option(flags, "-pkg-name")?
+    if package_name.contains("/") || package_name.contains("\\") ||
+        (package_name.split(".").any { segment => segment.is_empty() })
+    {
+        fail CodegenError.Invalid("Invalid Scala package name: $package_name")
+    }
+    let exclusions = flags.lookup("-exclude-tables") ?? ""
+    Options {
+        output_dir: require_option(flags, "-output-dir")?,
+        package_name: move package_name,
+        source_dir: require_option(flags, "-source-dir")?,
+        docker_image: flags.lookup("-use-docker-image") ?? "postgres:17-alpine",
+        connection_url: flags.lookup("-use-connection"),
+        exclude_tables: if exclusions.is_empty() { [] } else { exclusions.split(",") },
+        debug: (flags.lookup("-debug") ?? "") is "true" | "1",
+        force: (flags.lookup("-force") ?? "") is "true" | "1",
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, crypto.Unaudited, tls.Disabled } {
+        try {
+            let options = parse_args(std.os.args())?
+            generate(options)?
+            0
+        } catch {
+            CodegenError.Invalid(message) => report_failure(message),
+            pg.Error.Server(err) => report_failure("PostgreSQL ${err.code}: ${err.message}"),
+            pg.Error.Config(message) | pg.Error.Io(message) | pg.Error.Protocol(message) |
+            pg.Error.Auth(message) | pg.Error.Tls(message) | pg.Error.Codec(message) |
+            pg.Error.Unsupported(message) => report_failure(message),
+            pg.Error.Closed => report_failure("PostgreSQL connection closed"),
+            std.sys.IoError { path, kind } => report_failure("$path: $kind"),
+            std.os.Errno { code } => report_failure("System error $code"),
+            std.Malformed { .. } => report_failure("Invalid UTF-8 or numeric data"),
+            std.Overflow { .. } => report_failure("Numeric value out of range"),
+        }
+    }
+}
+
+priv fn report_failure(message: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("Failure: $message")
+    1
+}
+
+priv fn generate(options: Options)
+    needs { std.sys.Host, std.os.Libc, crypto.Crypto, tls.Tls }
+    fails { CodegenError, pg.Error, std.sys.IoError, std.os.Errno, std.Malformed, std.Overflow }
+{
+    let (migrations, digest) = read_migrations(options.source_dir)?
+    if options.debug {
+        std.sys.Stdio.write_out("Found ${migrations.len()} migration files (SHA1: $digest)\n")?
+    }
+    let package_dir = std.path.join(options.output_dir, options.package_name.replace(".", "/"))
+    let output_dir = std.path.join(package_dir, digest)
+    if !options.force && std.sys.Fs.exists(output_dir)? {
+        std.sys.Stdio.write_out("Generated code already exists in $output_dir. Skipping code generation.\n")?
+        return
+    }
+    if migrations.is_empty() {
+        fail CodegenError.Invalid("Cannot find any .sql files in ${options.source_dir}")
+    }
+
+    std.sys.Stdio.write_out("Generating Postgres models\n")?
+    let suffix = std.enc.hex_str(std.sys.Random.bytes(8)?)
+    let schema = if options.connection_url is .Some(url) {
+        introspect_url(url, suffix, options, migrations)?
+    } else {
+        introspect_container(suffix, options, migrations)?
+    }
+    let files = render_schema(schema, options.package_name)
+    publish_files(package_dir, digest, suffix, files)?
+    std.sys.Stdio.write_out("Generated ${files.len()} files\n")?
+}
+
+priv fn publish_files(package_dir: str, digest: str, suffix: str, files: Vec<ScalaFile>)
+    needs { std.sys.Fs, std.sys.Stdio, std.os.Libc } fails { std.sys.IoError, std.os.Errno }
+{
+    let parent = std.path.parent(package_dir) ?? "."
+    std.sys.Fs.make_dir_all(parent)?
+    let lock = std.sys.Fs.open("${package_dir}.lock", .ReadWriteCreateNoFollow)?
+    defer close_file(move lock)
+    std.os.flock(lock, .Exclusive)?
+    std.sys.Fs.make_dir_all(package_dir)?
+
+    let stage = "${package_dir}.new-${suffix}"
+    std.sys.Fs.make_dir_all(stage)?
+    defer remove_stage(stage)
+    for file in files {
+        std.sys.write_text(std.path.join(stage, file.name), file.contents)?
+    }
+
+    let target = std.path.join(package_dir, digest)
+    if std.sys.Fs.exists(target)? {
+        let previous = "${package_dir}.old-${suffix}"
+        std.sys.Fs.rename(target, previous)?
+        errdefer restore_previous(previous, target)
+        std.sys.Fs.rename(stage, target)?
+        remove_stage(previous)
+    } else {
+        std.sys.Fs.rename(stage, target)?
+    }
+
+    // Remove obsolete generated versions, leaving any unrelated files alone.
+    for entry in std.sys.Fs.list(package_dir)? {
+        if entry.kind is .Dir && entry.name != digest && entry.name.len() == 40 &&
+            (try std.enc.hex_decode_vec(entry.name)) is .Ok
+        {
+            std.sys.Fs.remove_tree(std.path.join(package_dir, entry.name))?
+        }
+    }
+    for file in files {
+        std.sys.Stdio.write_out("Created ${std.path.join(target, file.name)}\n")?
+    }
+}
+
+priv fn close_file(move file: std.os.Fd) needs { std.sys.Fs, std.sys.Stdio } {
+    std.sys.Fs.close(move file) catch { err => std.sys.Stdio.eprintln("Closing output lock: $err") }
+}
+
+priv fn remove_stage(path: str) needs { std.sys.Fs, std.sys.Stdio } {
+    try {
+        if std.sys.Fs.exists(path)? { std.sys.Fs.remove_tree(path)? }
+    } catch { err => std.sys.Stdio.eprintln("Removing $path: $err") }
+}
+
+priv fn restore_previous(from_path: str, to_path: str) needs { std.sys.Fs, std.sys.Stdio } {
+    std.sys.Fs.rename(from_path, to_path) catch { err => std.sys.Stdio.eprintln("Restoring $to_path: $err") }
+}
