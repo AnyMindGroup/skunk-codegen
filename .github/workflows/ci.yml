@@ -57,6 +57,8 @@ jobs:
     name: Publish command line binaries
     needs: [build]
     if: startsWith(github.ref, 'refs/tags/')
+    permissions:
+      contents: write
     strategy:
       matrix:
         os: [ubuntu-latest]
@@ -69,7 +71,9 @@ jobs:
           path: out
           merge-multiple: true
 
-      - name: Upload release binaries
-        uses: softprops/action-gh-release@v1
+      - name: Publish release with binaries
+        # v3 uploads assets to a draft before publishing the immutable release.
+        uses: softprops/action-gh-release@v3.1.1
         with:
           files: out/*
+          fail_on_unmatched_files: true
