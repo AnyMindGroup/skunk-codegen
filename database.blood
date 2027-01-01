@@ -42,7 +42,7 @@ priv fn remove_container(runtime: str, name: str) needs { std.sys.Process, std.s
 }
 
 priv fn introspect_container(suffix: str, options: Options, migrations: Vec<MigrationScript>) -> Schema
-    needs { std.sys.Host }
+    needs { std.sys.Host, crypto.Crypto, tls.Tls }
     fails { CodegenError, pg.Error, std.sys.IoError, std.Malformed, std.Overflow }
 {
     let runtime = container_runtime()?
@@ -78,7 +78,7 @@ priv fn introspect_container(suffix: str, options: Options, migrations: Vec<Migr
 }
 
 priv fn introspect_url(url: str, suffix: str, options: Options, migrations: Vec<MigrationScript>) -> Schema
-    needs { std.sys.Host }
+    needs { std.sys.Host, crypto.Crypto, tls.Tls }
     fails { CodegenError, pg.Error, std.sys.IoError, std.Malformed, std.Overflow }
 {
     let config = pg.Config.from_url(url)?
@@ -100,14 +100,16 @@ priv fn introspect_url(url: str, suffix: str, options: Options, migrations: Vec<
 }
 
 priv fn drop_database(mut admin: pg.Conn, identifier: str)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Stdio }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, tls.Tls }
 {
     let _ = admin.simple_query("DROP DATABASE $identifier") catch {
         err => { std.sys.Stdio.eprintln("Dropping temporary database $identifier: $err"); return }
     }
 }
 
-priv fn connect_ready(config: pg.Config) -> pg.Conn needs { std.sys.Host } fails { pg.Error } {
+priv fn connect_ready(config: pg.Config) -> pg.Conn
+    needs { std.sys.Host, crypto.Crypto, tls.Tls } fails { pg.Error }
+{
     let deadline = std.sys.Clock.now() + 25_000_000_000
     loop {
         match move (try pg.connect(config)) {
@@ -121,7 +123,7 @@ priv fn connect_ready(config: pg.Config) -> pg.Conn needs { std.sys.Host } fails
 }
 
 priv fn introspect(mut conn: pg.Conn, options: Options, migrations: Vec<MigrationScript>) -> Schema
-    needs { std.sys.Stdio, std.sys.Net, std.sys.Poll }
+    needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, tls.Tls }
     fails { CodegenError, pg.Error, std.sys.IoError, std.Malformed, std.Overflow }
 {
     for migration in migrations {

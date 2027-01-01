@@ -2,7 +2,7 @@
 
 `skunk-codegen` is a Scala 3 code generator for PostgreSQL database schemas. It introspects your database and generates type-safe Scala code for use with the [skunk](https://typelevel.org/skunk) functional Postgres library.
 
-The generator is written in [Blood](https://blood-lang.org/) and uses its native [`pg` client](https://github.com/anomalyco/blood/tree/v0.0.25/pkg/pg). It ships as a native command-line binary for generating Scala 3 code from disposable local PostgreSQL databases.
+The generator is written in [Blood](https://blood-lang.org/) and uses its native [`pg` client](https://github.com/anomalyco/blood/tree/HEAD/pkg/pg). It ships as a native command-line binary for generating Scala 3 code from disposable local PostgreSQL databases.
 
 ## Features
 
@@ -99,4 +99,6 @@ def skunkCodeGenTask(
 
 ## Build and test
 
-With [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25) installed, fetch the locked dependencies with `blood pkg fetch`, then run `blood build -o skunk_codegen`. Run `./test.sh` with Scala CLI, Java, and a working Docker or Podman runtime to build the native generator, generate Scala sources, then compile and exercise them against PostgreSQL.
+Install the Blood version pinned in [`package.blood`](package.blood), fetch the locked dependencies with `blood pkg fetch`, then run `blood build -o skunk_codegen`. Run `./test.sh` with Scala CLI, Java, and a working Docker or Podman runtime to build the native generator, generate Scala sources, then compile and exercise them against PostgreSQL.
+
+When upgrading Blood, update the `BLOOD_VERSION` environment variable in [the CI workflow](.github/workflows/ci.yml) and the toolchain pin in `package.blood`, then run `blood pkg update` to refresh the lockfile.

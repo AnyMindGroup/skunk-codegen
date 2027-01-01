@@ -110,7 +110,7 @@ priv const VIEWS_SQL: str = """
     """
 
 priv fn catalog_rows(mut conn: pg.Conn, sql: str) -> Vec<Vec<Option<Vec<u8>>>>
-    needs { std.sys.Net, std.sys.Poll } fails { pg.Error }
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error }
 {
     let results = conn.simple_query(sql)?
     let result = results.pop() catch { NotFound => fail pg.Error.Protocol("Missing catalog query result") }
@@ -130,7 +130,7 @@ priv fn column_text(cell: Option<Vec<u8>>) -> str fails { pg.Error, std.Malforme
 }
 
 priv fn load_schema(mut conn: pg.Conn, exclude_tables: Vec<str>) -> Schema
-    needs { std.sys.Net, std.sys.Poll } fails { CodegenError, pg.Error, std.Malformed, std.Overflow }
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { CodegenError, pg.Error, std.Malformed, std.Overflow }
 {
     let enums: Vec<PgEnum> = []
     for row in catalog_rows(mut conn, ENUMS_SQL)? {

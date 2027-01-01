@@ -58,7 +58,7 @@ priv fn parse_args(args: Vec<str>) -> Options fails { CodegenError } {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.os.Libc } {
+    provide { std.sys.Host, std.os.Libc, crypto.Unaudited, tls.Disabled } {
         try {
             let options = parse_args(std.os.args())?
             generate(options)?
@@ -84,7 +84,7 @@ priv fn report_failure(message: str) -> u8 needs { std.sys.Stdio } {
 }
 
 priv fn generate(options: Options)
-    needs { std.sys.Host, std.os.Libc }
+    needs { std.sys.Host, std.os.Libc, crypto.Crypto, tls.Tls }
     fails { CodegenError, pg.Error, std.sys.IoError, std.os.Errno, std.Malformed, std.Overflow }
 {
     let (migrations, digest) = read_migrations(options.source_dir)?
